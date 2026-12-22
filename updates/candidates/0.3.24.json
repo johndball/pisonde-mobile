@@ -1,0 +1,18 @@
+{
+  "schema": 2,
+  "compatibility": "app-only-v1",
+  "version": "0.3.24",
+  "commit": "4072f745ee2579e056c23e01c820da08fd171f92",
+  "files": {
+    "field_features.py": "db119ef3abd760945aa8dc7570f07404462033cc24430afec7ce78ee7bc6fdf7",
+    "field_ui.py": "a9150a3b9de92861055a7a89494d0c6bc84a31dcd4c3970e5e71fbbf85998c2c",
+    "hardware.py": "a36d90e32e93e20aeb6a0db245b0dfc4b3619da535f3e61aee360627262274de",
+    "mobile.py": "ae7e7ceaf5ecb61b94514c767b2de053ffbece6f6ab6b6c095418ee8df52e121",
+    "sdr_health.py": "9f4de3748c60439b9bb7580ab9c600500cee0472a47916b71da017b8f1186bc4",
+    "storage_maintenance.py": "2dc51f72f7506fc8902c657d0f44a83a4129669092af6a9455147ea781253fa5",
+    "update_manager.py": "21a44d9274ffde4120444c9cb886e4b0b9afd4808f48082ab8a40b1875981351",
+    "update_ui.py": "ff7b33996ca081f6d56bfc63b0fb8a0bc203b3b1985f8290da6500c5581166f9",
+    "verify_recovery.py": "984f5c709fd681e855c4fc7ebba96b2cf90cc0191bab4cc089ee504ae9908665",
+    "wifi_control.py": "fbf1202127d0779698f46901550df206d560b4f4440ffd78f9b4123671ff9cbb"
+  }
+}
