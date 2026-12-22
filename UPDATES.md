@@ -68,3 +68,18 @@ GUI restart/shutdown requests are rejected while an update is running, queued or
 ## Support migration (0.3.23)
 
 The Wi-Fi broker requests a fixed transient support worker from systemd rather than writing /etc itself. The worker checks update/power interlocks and applies timer setup outside the broker's read-only namespace. Scheduled/manual update workers also check support setup. Broker protection is not relaxed.
+
+## Optional stock weather uploader
+
+The Updates page displays a separate **Weather uploader (radiosonde_auto_rx)** section when the independent PiSonde UDP sidecar is installed under `/opt/pisonde-weather-uploader`. The existing timer checks the official Project Horus stable-release endpoint approximately every six hours. **Check auto_rx now** also refreshes it on demand. **Upgrade auto_rx** starts a background upgrade of a newer patch release in the same major/minor series; major/minor changes are shown but require manual compatibility review. This feature does not install the optional sidecar on a system without it.
+
+The worker stages a new checkout and virtual environment in a separate version directory, runs the upstream build and Python dependency checks without root privileges, and preserves the station configuration in a version-local copy. Newly introduced MQTT and Apprise integrations default to disabled. The original station configuration remains available for recovery and is used as the source for subsequent upgrades; edit that original file before upgrading if station settings need changing. The UDP receive buffer is retained at a size sufficient for native RS41 JSON. The PiSonde SDR driver, decoder checkout, receiver database and signed application channel are unaffected.
+
+Once staged, the worker switches only the uploader service, waits for its loopback UDP listener and restarts the forwarder. Failed startup restores the previous service configuration. An interrupted switch is recovered by the existing update-recovery worker. The original installation and staged release directories remain on disk; ensure at least 2 GiB free before upgrading. No synthetic telemetry is sent to test an upgrade. A real SondeHub-accepted reception is the end-to-end check.
+
+Unlike the PiSonde application, these upstream releases are fetched directly from the official Project Horus GitHub repository via HTTPS and are not authenticated with the PiSonde publisher key. Only checks are automatic; use the button when convenient to briefly pause weather reporting. Worker logs:
+
+```sh
+sudo journalctl -u pisonde-weather-maintenance -n 100 --no-pager
+sudo journalctl -fu pisonde-weather-uploader -u pisonde-weather-forward
+```

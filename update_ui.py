@@ -1,4 +1,5 @@
 """Small local update controls, using the existing privileged broker and CSRF guard."""
+import logging
 from flask import jsonify,request
 
 CONTENT=r'''<h1>Software updates</h1>
@@ -47,22 +48,51 @@ for(const action of ['check','install'])document.getElementById(action).onclick=
  catch(e){result.textContent=e.message;document.getElementById('check').disabled=false;document.getElementById('install').disabled=false;}
 };
 refresh();setInterval(refresh,2000);
-</script>'''
+</script>
+<fieldset><legend>Weather uploader (radiosonde_auto_rx)</legend>
+<p id="weather-summary">Loading weather uploader status…</p>
+<button id="weather-check" disabled>Check auto_rx now</button>
+<button id="weather-install" disabled>Upgrade auto_rx</button>
+<p>Checks stable upstream releases every six hours. Upgrades run in the background when requested; the PiSonde receiver keeps listening. Only weather reporting pauses at switchover. Station settings and location privacy are preserved. Upstream releases use GitHub HTTPS, separately from signed PiSonde updates.</p>
+<p id="weather-details" role="status" style="white-space:pre-wrap"></p>
+</fieldset>
+<script>
+(()=>{
+ const summary=document.getElementById('weather-summary'),details=document.getElementById('weather-details'),check=document.getElementById('weather-check'),install=document.getElementById('weather-install');
+ let working=false,refreshing=false;
+ function render(s){
+  summary.textContent=s.present?'Installed: '+(s.installed_version||'unknown')+' · Available: '+(s.available_version||'not checked')+' · '+(s.phase||'Ready'):'Optional weather uploader is not installed.';
+  details.textContent=s.present?'Last check: '+(s.last_check||'never')+'\nLast successful upgrade: '+(s.last_success||'none'):'';
+  check.disabled=working||!s.present||!!s.busy;install.disabled=check.disabled||!s.can_install;
+ }
+ async function refreshWeather(){if(refreshing||working)return;refreshing=true;try{const r=await bounded('/api/updates?weather=1');const s=await r.json();if(!r.ok)throw Error(s.error||'Weather status unavailable');render(s);}catch(e){details.textContent=e.message+' Retrying…';check.disabled=true;install.disabled=true;}finally{refreshing=false;}}
+ for(const [button,operation] of [[check,'weather_check'],[install,'weather_install']])button.onclick=async()=>{
+  if(operation==='weather_install'&&!confirm('Upgrade the separate auto_rx weather uploader? Live weather reporting will pause briefly.'))return;
+  working=true;check.disabled=true;install.disabled=true;details.textContent='Queueing weather update…';
+  try{render(await call({operation}));}catch(e){details.textContent=e.message;}finally{working=false;await refreshWeather();}
+ };
+ refreshWeather();setInterval(refreshWeather,5000);
+})();
+</script>
+'''
 
 def install(module):
     import field_features as f
     def page():return f.page(CONTENT)
     def api():
-        if request.method=='GET':value={'operation':'status'}
+        if request.method=='GET':value={'operation':'weather_status' if request.args.get('weather')=='1' else 'status'}
         else:
             module.csrf();value=request.get_json(silent=True)
             if not isinstance(value,dict):return jsonify(error='Invalid update request'),400
-        if value.get('operation') not in ('status','set_auto','set_policy','check','install'):return jsonify(error='Invalid update action'),400
+        if value.get('operation') not in ('status','set_auto','set_policy','check','install','weather_status','weather_check','weather_install'):return jsonify(error='Invalid update action'),400
         try:
             data=f.broker('update',**value)
             if value.get('operation')=='status':data['running_version']=module.VERSION
             return jsonify(data)
-        except Exception as exc:return jsonify(error=str(exc)),503
+        except Exception as exc:
+            if value.get('operation','').startswith('weather_'):
+                logging.exception('Weather update request failed');return jsonify(error='Weather update unavailable; inspect worker log or retry.'),503
+            return jsonify(error=str(exc)),503
     @module.app.after_request
     def no_cache(response):
         if request.path in ('/updates','/api/updates'):response.headers['Cache-Control']='no-store'

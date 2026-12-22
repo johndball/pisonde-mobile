@@ -434,7 +434,8 @@ def power_action(value):
     import update_manager as u
     with u.locked():
         if u.power_pending():raise RuntimeError('A device power action is already pending')
-        if (u.STATE/'pending.json').exists():raise RuntimeError('Recover the interrupted update before restarting/shutting down')
+        if (u.STATE/'pending.json').exists() or (u.STATE/'weather-pending.json').exists():raise RuntimeError('Recover the interrupted update before restarting/shutting down')
+        if u.current_weather_queued():raise RuntimeError('A weather update is queued; wait for it to finish')
         state=u.status()
         if state.get('phase')=='Queued' and not state.get('completed_at'):raise RuntimeError('An update is queued; wait for it to finish')
         operation=value['operation'];target='reboot' if operation=='restart' else 'poweroff'
