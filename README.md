@@ -2,7 +2,7 @@
 
 A Raspberry Pi field receiver for amateur balloon and weather-sonde recovery: sequential SDR scanning, a simple phone dashboard, and durable local coordinates when recovery has to wait.
 
-**Application: 0.3.23 · Signed application updates**
+**Application: 0.3.24 · Signed application updates**
 
 Fresh installs of 0.3.16 automatically verify the signed release and enroll its public key during setup. Existing enrolled devices update through the GUI. Older unenrolled devices still need one-time [signed-update enrollment](SIGNED-UPDATES.md). Source commits alone do not deploy updates; publisher signature and signed-channel publication are required.
 
@@ -80,7 +80,7 @@ Read [CHANGELOG.md](CHANGELOG.md) for the version history and [GitHub Releases](
 
 ## Background updates
 
-Version 0.3.23 retains three independent automatic-install options: a selectable two-hour maintenance window in 24-hour local time, installation at the next reboot after a missed window, and immediate installation when a new version is detected. Checks run about every six hours. Defaults preserve scheduled 0300–0500 installation; the other options start off. Manual checks and installation remain available. Updates use a curated stable manifest pinned to immutable source commits, preserve local configuration/history and attempt rollback on failure.
+Version 0.3.24 retains three independent automatic-install options: a selectable two-hour maintenance window in 24-hour local time, installation at the next reboot after a missed window, and immediate installation when a new version is detected. Checks run about every six hours. Defaults preserve scheduled 0300–0500 installation; the other options start off. Manual checks and installation remain available. Updates use a curated stable manifest pinned to immutable source commits, preserve local configuration/history and attempt rollback on failure.
 
 For an existing device, follow the [one-time updater setup](UPDATES.md). New installations configure update support during initial hardware setup. Application updates do not install OS/dependency changes or database migrations.
 
@@ -154,3 +154,5 @@ The Wi-Fi page shows live IPv4/CIDR values under each runtime MAC/interface, or 
 Recovery/startup history retains the last 60 records in /var/lib/pisonde-updater/wifi-recovery.json. It contains fixed diagnostic fields and boot IDs; no raw logs, SSIDs, MACs or credentials. Runtime counters/rate limits still reset with the broker. A USB device reset may not recover a fault requiring actual power removal. Replug the Linksys if needed; do not power-cycle the shared hub automatically.
 
 Updater support migrations now run outside the broker's read-only /etc namespace through a fixed systemd worker. The broker retains ProtectSystem=full. The next normal update worker also checks for a pending migration. Existing installations need iproute2 and iputils-ping for the new local-link probe; missing commands produce an unavailable check, never a reset. Fresh installs explicitly install both packages. No new production dependency is downloaded by an application-only update.
+
+For installations with the optional separate stock auto_rx weather uploader, the Updates page also provides upstream release checks and a manual background upgrade button. See [UPDATES.md](UPDATES.md).

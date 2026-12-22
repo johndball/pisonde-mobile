@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Root-owned, app-only stable-channel updater. Never changes radio configuration."""
-import ast,base64,contextlib,fcntl,hashlib,json,logging,os,pwd,re,stat,shutil,sqlite3,subprocess,sys,tempfile,time,urllib.request,uuid
+import ast,base64,configparser,contextlib,fcntl,hashlib,json,logging,os,pwd,re,stat,shutil,sqlite3,subprocess,sys,tempfile,time,urllib.request,uuid
 from datetime import datetime,timezone,timedelta
 from pathlib import Path
 
@@ -12,7 +12,7 @@ HARDWARE=Path('/etc/pisonde-mobile/hardware.json')
 RAW='https://raw.githubusercontent.com/johndball/pisonde-mobile/'
 API='https://api.github.com/repos/johndball/pisonde-mobile/'
 CHANNEL=API+'contents/updates/signed-stable.json?ref=main'
-UPDATER_VERSION='0.3.23'
+UPDATER_VERSION='0.3.24'
 FILES={'mobile.py','field_features.py','field_ui.py','wifi_control.py','sdr_health.py','hardware.py','storage_maintenance.py','verify_recovery.py','update_manager.py','update_ui.py'}
 TRUST=Path('/etc/pisonde-mobile/update-signing-public.pem')
 ENROLL_FINGERPRINT='34e43261378f0235107cc0d1e3eb8d2bed7d44c44d995323d7646203235dbfd0'
@@ -312,6 +312,8 @@ def run(action):
         raise
     with locked():
         if power_pending():raise RuntimeError('Device restart/shutdown is pending')
+        if current_weather_queued():raise RuntimeError('Weather update is queued')
+        if (STATE/'weather-pending.json').exists():weather_recover()
         ensure_support()
         current=read(STATE/'status.json',{})
         ident=current.get('operation_id') if current.get('phase')=='Queued' and current.get('operation')==action else uuid.uuid4().hex
@@ -353,12 +355,243 @@ def run(action):
             update_status(phase='Rolled back' if rolled_back else 'Update check/install failed',outcome='rolled_back' if rolled_back else 'failed',completed_at=now(),last_error=str(exc)[:300])
             raise
 
+# Keep the optional stock auto_rx uploader completely separate from the SDR
+# decoder checkout and the signed PiSonde application update channel.
+WEATHER=Path('/opt/pisonde-weather-uploader')
+WEATHER_UNITS=('pisonde-weather-uploader.service','pisonde-weather-forward.service')
+WEATHER_OVERRIDE=Path('/etc/systemd/system/pisonde-weather-uploader.service.d/zz-weather-version.conf')
+WEATHER_REPO='https://github.com/projecthorus/radiosonde_auto_rx.git'
+WEATHER_LATEST='https://api.github.com/repos/projecthorus/radiosonde_auto_rx/releases/latest'
+
+def weather_present():
+    return all((WEATHER/name).is_file() for name in ('auto_rx/autorx/__init__.py','venv/bin/python','station.cfg','forward.py'))
+
+def weather_version(source):
+    tree=ast.parse((source/'autorx/__init__.py').read_text())
+    for node in tree.body:
+        if isinstance(node,ast.Assign) and any(isinstance(n,ast.Name) and n.id=='__version__' for n in node.targets):
+            value=ast.literal_eval(node.value);version(value);return value
+    raise RuntimeError('Unknown auto_rx source version')
+
+def weather_source():
+    if not WEATHER_OVERRIDE.exists():return WEATHER/'auto_rx'
+    match=re.search(r'(?m)^WorkingDirectory=(.*)$',WEATHER_OVERRIDE.read_text())
+    if not match:raise RuntimeError('Unrecognized weather uploader override')
+    source=Path(match[1]);root=WEATHER/'versions'
+    if source.parent.parent!=root or source.name!='auto_rx':raise RuntimeError('Invalid weather uploader path')
+    return source
+
+def weather_update_status(**fields):
+    value=read(STATE/'weather-status.json',{});value.update(fields);put(STATE/'weather-status.json',value)
+
+def weather_status():
+    state=read(STATE/'weather-status.json',{})
+    present=weather_present();state.update(present=present,installed_version=None,can_install=False)
+    if not present:return state
+    try:
+        installed=weather_version(weather_source());state['installed_version']=installed
+        state['can_install']=bool(state.get('available_version') and version(state['available_version'])>version(installed) and version(state['available_version'])[:2]==version(installed)[:2])
+    except Exception:
+        state.update(phase='Unable to identify installed auto_rx version',can_install=False)
+    limit=90 if state.get('phase')=='Queued' else 1200
+    if state.get('busy') and time.time()-state.get('started_epoch',0)>limit:
+        state.update(busy=False,phase='Worker timed out; check again')
+    return state
+
+def weather_catalog():
+    request=urllib.request.Request(WEATHER_LATEST,headers={'User-Agent':'PiSonde-Mobile-Updater/1','Cache-Control':'no-cache'})
+    with urllib.request.urlopen(request,timeout=25) as response:
+        if response.geturl()!=WEATHER_LATEST:raise RuntimeError('Unexpected auto_rx release redirect')
+        raw=response.read(262145)
+    if len(raw)>262144:raise RuntimeError('auto_rx release response too large')
+    value=strict_json(raw);tag=value.get('tag_name','')
+    if value.get('draft') is not False or value.get('prerelease') is not False or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',tag):
+        raise RuntimeError('No supported stable auto_rx release')
+    return tag[1:]
+
+def weather_build_command(folder,args,cwd):
+    # Upstream build scripts and Python package installation never run as root.
+    # Restrict writable space and hardware access; use a disposable, separate uid.
+    result=subprocess.run(['/usr/bin/systemd-run','--wait','--pipe','--collect','--service-type=exec',
+        '--property=User=nobody','--property=Group=nogroup','--property=NoNewPrivileges=yes',
+        '--property=ProtectSystem=strict','--property=ProtectHome=yes','--property=PrivateDevices=yes',
+        '--property=PrivateTmp=yes','--property=ReadWritePaths='+str(folder),
+        '--property=InaccessiblePaths=-/var/lib/pisonde-mobile -/etc/pisonde-mobile -/var/lib/pisonde-updater -/opt/pisonde-mobile -/var/lib/pisonde-weather-uploader',
+        '--property=CPUWeight=20','--property=MemoryMax=700M','--property=Nice=10',
+        '--property=RuntimeMaxSec=600','--working-directory='+str(cwd),
+        '--setenv=HOME='+str(folder),'--setenv=PATH='+str(folder/'venv/bin')+':/usr/bin:/bin',
+        *args],timeout=620)
+    if result.returncode:raise RuntimeError('auto_rx staging command failed; inspect worker journal')
+
+def weather_stage(target):
+    version(target)
+    if WEATHER.is_symlink() or WEATHER.stat().st_uid!=0 or WEATHER.stat().st_mode & 0o022:raise RuntimeError('Unsafe auto_rx installation root')
+    root=WEATHER/'versions';root.mkdir(mode=0o755,exist_ok=True)
+    if root.is_symlink() or root.stat().st_uid!=0 or root.stat().st_mode & 0o022:raise RuntimeError('Unsafe auto_rx staging root')
+    if shutil.disk_usage(root).free<2*1024**3:raise RuntimeError('At least 2 GiB free space is required to build auto_rx')
+    folder=Path(tempfile.mkdtemp(prefix='v'+target+'-',dir=root))
+    account=pwd.getpwnam('nobody');os.chown(folder,account.pw_uid,account.pw_gid);folder.chmod(0o755)
+    try:
+        weather_build_command(folder,['/usr/bin/git','clone','--depth','1','--single-branch','--branch','v'+target,WEATHER_REPO,str(folder/'checkout')],folder)
+        checkout=folder/'checkout';source=checkout/'auto_rx'
+        if weather_version(source)!=target:raise RuntimeError('auto_rx release version mismatch')
+        # Refuse incompatible config changes instead of replacing local settings.
+        template=configparser.RawConfigParser();template.read(source/'station.cfg.example')
+        config=configparser.RawConfigParser();config.read(WEATHER/'station.cfg')
+        if not template.sections() or not config.sections():raise RuntimeError('Missing auto_rx configuration template or local config')
+        # Only the newly introduced optional integrations may use defaults.
+        # Explicitly disable them; preserve all current station settings.
+        optional={'apprise','mqtt'}
+        for section in template.sections():
+            missing=not config.has_section(section) or any(not config.has_option(section,key) for key in template.options(section))
+            if missing and section not in optional:
+                raise RuntimeError('New auto_rx configuration options require review; original configuration preserved')
+            if section in optional and missing:
+                if not config.has_section(section):config.add_section(section)
+                for key,value in template.items(section):
+                    if not config.has_option(section,key):config.set(section,key,value)
+                config.set(section,section+'_enabled','False')
+        # Current native RS41 JSON can exceed the upstream 1024-byte UDP buffer.
+        weather_build_command(folder,['/usr/bin/python3','-c',
+            "from pathlib import Path; p=Path('autorx/udplistener.py'); s=p.read_text(); assert 'recvfrom(1024)' in s or 'recvfrom(65535)' in s; p.write_text(s.replace('recvfrom(1024)','recvfrom(65535)'))"],source)
+        weather_build_command(folder,['/usr/bin/python3','-m','venv',str(folder/'venv')],folder)
+        python=str(folder/'venv/bin/python')
+        weather_build_command(folder,[python,'-m','pip','install','-r',str(source/'requirements.txt')],source)
+        weather_build_command(folder,[python,'-m','pip','check'],source)
+        weather_build_command(folder,['/bin/bash','build.sh'],source)
+        weather_build_command(folder,[python,'auto_rx.py','--help'],source)
+        # Keep the venv in its original absolute location (pip shebangs use it).
+        # Only this root-owned link is needed for systemd's stable path format.
+        # Refuse hardlinks and special files before taking ownership.
+        for base,dirs,files in os.walk(folder,followlinks=False):
+            for name in files:
+                info=(Path(base)/name).lstat()
+                if not stat.S_ISLNK(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1):
+                    raise RuntimeError('Unexpected file in auto_rx staging tree')
+        command(['/usr/bin/chown','-hR','root:root',str(folder)])
+        if (folder/'auto_rx').exists() or (folder/'auto_rx').is_symlink():raise RuntimeError('Unexpected staged auto_rx link')
+        (folder/'auto_rx').symlink_to('checkout/auto_rx',target_is_directory=True)
+        # Do not follow source/venv symlinks while adjusting permissions.
+        for base,dirs,files in os.walk(folder,followlinks=False):
+            for path in [Path(base),*(Path(base)/name for name in files)]:
+                if not path.is_symlink():path.chmod((path.stat().st_mode & ~0o7022) | 0o044)
+        # The running service account can read the merged config, never modify it.
+        import io
+        output=io.StringIO();config.write(output)
+        atomic(folder/'station.cfg',output.getvalue().encode(),0o640)
+        os.chown(folder/'station.cfg',0,pwd.getpwnam('pisonde-mobile').pw_gid)
+        return folder
+    except BaseException:
+        shutil.rmtree(folder,ignore_errors=True);raise
+
+def weather_services(action):
+    for unit in (reversed(WEATHER_UNITS) if action=='stop' else WEATHER_UNITS):
+        command(['systemctl',action,unit])
+
+def weather_health(seconds=60):
+    deadline=time.monotonic()+seconds
+    while time.monotonic()<deadline:
+        try:
+            if command(['systemctl','is-active',WEATHER_UNITS[0]])=='active' and re.search(r'\b127\.0\.0\.1:50000\b',command(['ss','-H','-lun'])):
+                command(['systemctl','start',WEATHER_UNITS[1]])
+                time.sleep(3)
+                if all(command(['systemctl','is-active',unit])=='active' for unit in (*WEATHER_UNITS,'pisonde-mobile.service')):return
+        except Exception:pass
+        time.sleep(1)
+    raise RuntimeError('auto_rx failed local UDP listener or service health checks')
+
+def weather_restore(transaction):
+    previous=transaction['previous_override']
+    if previous is None:WEATHER_OVERRIDE.unlink(missing_ok=True)
+    else:atomic(WEATHER_OVERRIDE,base64.b64decode(previous,validate=True))
+    command(['systemctl','daemon-reload'])
+
+def weather_recover():
+    pending=read(STATE/'weather-pending.json')
+    if not pending:return
+    weather_services('stop');weather_restore(pending)
+    command(['systemctl','reset-failed',*WEATHER_UNITS]);command(['systemctl','start',WEATHER_UNITS[0]])
+    weather_health();(STATE/'weather-pending.json').unlink()
+    weather_update_status(phase='Previous auto_rx restored after interrupted upgrade',busy=False)
+
+def weather_activate(folder):
+    # Config, callsign, privacy settings, the old venv (used by the forwarder),
+    # the database and the main PiSonde services are never modified here.
+    previous=WEATHER_OVERRIDE.read_bytes() if WEATHER_OVERRIDE.exists() else None
+    pending=dict(previous_override=base64.b64encode(previous).decode() if previous is not None else None)
+    put(STATE/'weather-pending.json',pending)
+    source=folder/'auto_rx';python=folder/'venv/bin/python'
+    debug=WEATHER_OVERRIDE.parent/'debug.conf'
+    verbose=' -v' if debug.is_file() and re.search(r'(?m)^ExecStart=.*(?:\s-v)(?:\s|$)',debug.read_text()) else ''
+    override=f'''[Unit]\nRequires=pisonde-update-recover.service\nAfter=pisonde-update-recover.service\n[Service]\nWorkingDirectory={source}\nEnvironment=PATH={folder}/venv/bin:/usr/local/bin:/usr/bin:/bin\nExecStart=\nExecStart={python} -u auto_rx.py -c {folder}/station.cfg -l /var/lib/pisonde-weather-uploader/log -m UDP -f 403.000{verbose}\n'''
+    try:
+        weather_services('stop');atomic(WEATHER_OVERRIDE,override.encode());command(['systemctl','daemon-reload'])
+        command(['systemctl','reset-failed',*WEATHER_UNITS]);command(['systemctl','start',WEATHER_UNITS[0]]);weather_health()
+    except BaseException:
+        weather_recover();raise
+    (STATE/'weather-pending.json').unlink()
+    weather_update_status(last_success=now())
+
+def weather_run(install=False,periodic=False):
+    if not weather_present():return
+    if install:command(['systemctl','start','pisonde-update-recover.service'])
+    with locked():
+        if power_pending() or (STATE/'pending.json').exists():raise RuntimeError('Another maintenance action is pending')
+        if (STATE/'weather-pending.json').exists():weather_recover()
+        if periodic and current_weather_queued():return
+        current=weather_status()
+        if periodic and time.time()-current.get('checked_epoch',0)<6*3600:return
+        weather_update_status(phase='Checking upstream auto_rx',busy=True,started_epoch=time.time())
+        try:
+            target=weather_catalog()
+            weather_update_status(available_version=target,last_check=now(),checked_epoch=time.time())
+            installed=weather_version(weather_source())
+            if version(target)<=version(installed):weather_update_status(phase='Up to date');return
+            if install and version(target)[:2]!=version(installed)[:2]:raise RuntimeError('Major/minor auto_rx upgrades require configuration review')
+            if not install:
+                weather_update_status(phase='Update available' if version(target)[:2]==version(installed)[:2] else 'New major/minor release; manual configuration review required');return
+            if not all(command(['systemctl','is-active',unit])=='active' for unit in WEATHER_UNITS):raise RuntimeError('Weather services are not running; upgrade refused')
+            weather_update_status(phase='Building and validating stock auto_rx')
+            folder=weather_stage(target)
+            weather_update_status(phase='Restarting weather uploader only')
+            try:weather_activate(folder)
+            except BaseException:
+                if not (STATE/'weather-pending.json').exists():shutil.rmtree(folder,ignore_errors=True)
+                raise
+            weather_update_status(phase='Up to date')
+        except BaseException:
+            logging.exception('Weather update failed')
+            if not weather_status().get('phase','').startswith('Previous auto_rx restored'):
+                weather_update_status(phase='Weather update failed; inspect worker journal')
+            raise
+        finally:weather_update_status(busy=False)
+
+def current_weather_queued():
+    state=weather_status()
+    return bool(state.get('present') and state.get('phase')=='Queued' and state.get('busy'))
+
+def weather_queue(action):
+    if not weather_present():raise RuntimeError('Optional weather uploader is not installed')
+    with locked():
+        if power_pending() or (STATE/'pending.json').exists():raise RuntimeError('Another maintenance action is pending')
+        if weather_status().get('busy'):raise RuntimeError('Weather update already in progress')
+        if status().get('phase')=='Queued':raise RuntimeError('PiSonde update is queued')
+        weather_update_status(phase='Queued',busy=True,started_epoch=time.time())
+        try:command(['/usr/bin/systemd-run','--collect','--no-block','--unit=pisonde-weather-maintenance',
+                     '--property=RuntimeMaxSec=20min','/usr/bin/python3',str(APP/'update_manager.py'),action])
+        except Exception:
+            weather_update_status(phase='Could not queue weather update',busy=False);raise
+    return weather_status()
+
+
 def broker_action(value):
     if os.geteuid()!=0:raise RuntimeError('Update control requires root broker')
     action=value.get('operation')
     expected={'action','operation','settings'} if action=='set_policy' else {'action','operation','enabled'} if action=='set_auto' else {'action','operation'}
     if set(value)!=expected:raise RuntimeError('Unexpected update parameters')
     if action=='status':return status()
+    if action=='weather_status':return weather_status()
+    if action in ('weather_check','weather_install'):return weather_queue(action)
     if action=='set_auto':
         if type(value['enabled']) is not bool:raise RuntimeError('Automatic updates must be true or false')
         cfg=settings();cfg.update(scheduled=value['enabled'],reboot_if_missed=False,immediate=False)
@@ -387,7 +620,7 @@ def broker_action(value):
 
 RECOVER_UNIT='''[Unit]
 Description=Recover interrupted PiSonde application update
-Before=pisonde-mobile.service pisonde-wifi-control.service
+Before=pisonde-mobile.service pisonde-wifi-control.service pisonde-weather-uploader.service pisonde-weather-forward.service
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /opt/pisonde-mobile/update_manager.py recover
@@ -536,7 +769,25 @@ def main():
             if power_pending() or (STATE/'pending.json').exists():return
             return ensure_support()
     if action=='recover':
-        with locked():return recover()
+        with locked():
+            recover()
+            pending=read(STATE/'weather-pending.json')
+            if pending:
+                # At boot both weather services are ordered after this unit.
+                # Restore the last working override without starting services here.
+                weather_restore(pending);(STATE/'weather-pending.json').unlink()
+                weather_update_status(phase='Previous auto_rx restored after interrupted upgrade',busy=False)
+            return
+    if action in ('weather_check','weather_install'):
+        try:return weather_run(install=action=='weather_install')
+        except Exception:
+            if current_weather_queued():weather_update_status(phase='Weather worker could not start; retry',busy=False)
+            raise
+    if action=='run':
+        try:return run(action)
+        finally:
+            try:weather_run(periodic=True)
+            except Exception:logging.exception('Background weather check failed')
     return run(action)
 if __name__=='__main__':
     try:main()

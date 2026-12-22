@@ -54,6 +54,10 @@
   },
   {
     "tag": "v0.3.23",
+    "commit": "cf16a08e1d86300850c9a57f5c95ec6451a33b9c"
+  },
+  {
+    "tag": "v0.3.24",
     "commit": "signed-stable"
   }
 ]

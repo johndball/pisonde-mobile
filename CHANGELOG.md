@@ -2,6 +2,10 @@
 
 Application versions, stable-channel deployments and GitHub Releases are related but distinct. An enrolled device installs only the immutable source snapshot authenticated by `updates/signed-stable.json` (legacy devices use `updates/stable.json`); publishing a tag alone does not deploy code. GitHub Releases are available from the repository's Releases page.
 
+## 0.3.24 — 2026-12-22
+
+- Add independent stable-release checks and manual background upgrades for the optional stock auto_rx weather uploader on the Updates page. Preserve existing station configuration, receiver privacy, and the PiSonde SDR pipeline; roll back a failed uploader startup.
+
 ## 0.3.23 — 2026-10-30
 
 - Add one plain-text header health row with CPU utilization, CPU temperature (°C/°F), disk free space/percentage and undervoltage/throttling flags. Sample in the background; unsupported battery/input-voltage readings show N/A.

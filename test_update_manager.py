@@ -12,6 +12,9 @@ class UpdateTests(unittest.TestCase):
         for name,path in {'APP':root/'app','STATE':root/'state','BACKUPS':root/'backups','DATA':root/'data.sqlite3','HARDWARE':root/'hardware.json'}.items():
             p=patch.object(u,name,path);p.start();self.addCleanup(p.stop)
         u.APP.mkdir();u.STATE.mkdir();u.BACKUPS.mkdir()
+        # Normal update tests start with support already installed. Migration tests
+        # explicitly remove this marker before testing the root-only setup path.
+        u.put(u.STATE/'support.json',dict(version=u.UPDATER_VERSION))
         for name in u.FILES:(u.APP/name).write_text("VERSION='0.3.10'\n" if name=='mobile.py' else '# original\n')
         with sqlite3.connect(u.DATA) as db:db.execute('CREATE TABLE receptions(id INTEGER)');db.execute('INSERT INTO receptions VALUES(42)')
         self.source={name:("VERSION='0.3.11'\n" if name=='mobile.py' else '# updated\n').encode() for name in u.FILES}
@@ -240,6 +243,7 @@ class UpdateTests(unittest.TestCase):
         with patch.object(u,'command'),patch.object(u,'catalog') as catalog,patch.object(u,'stage') as stage:u.run('run')
         catalog.assert_not_called();stage.assert_not_called()
     def test_support_request_launches_fixed_worker_outside_broker(self):
+        (u.STATE/'support.json').unlink()
         u.put(u.STATE/'settings.json',dict(u.DEFAULT))
         with patch.object(u,'command') as command,patch.object(u,'install_support') as install:
             u.request_support();install.assert_not_called()
@@ -251,6 +255,7 @@ class UpdateTests(unittest.TestCase):
             (u.STATE/'pending.json').unlink();u.main();ensure.assert_called_once()
 
     def test_support_migrates_old_timer_once(self):
+        (u.STATE/'support.json').unlink()
         u.put(u.STATE/'settings.json',dict(automatic=False,window_start=3,window_end=5))
         with patch.object(u,'install_support') as support:
             u.ensure_support();support.assert_called_once()
@@ -272,3 +277,66 @@ class UpdateTests(unittest.TestCase):
         local=datetime(2026,10,28,4,tzinfo=timezone(timedelta(hours=-4)))
         self.assertTrue(u.in_window(u.DEFAULT,local))
         self.assertFalse(u.in_window(u.DEFAULT,local.astimezone(timezone.utc)))
+
+class WeatherUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        root=Path(self.temp.name)
+        for name,path in {'WEATHER':root/'weather','WEATHER_OVERRIDE':root/'units'/'version.conf','STATE':root/'state','APP':root/'app','POWER_PENDING':root/'power.json'}.items():
+            p=patch.object(u,name,path);p.start();self.addCleanup(p.stop)
+        self.source=u.WEATHER/'auto_rx';(self.source/'autorx').mkdir(parents=True)
+        (self.source/'autorx/__init__.py').write_text('__version__ = "1.9.0"\n')
+        (u.WEATHER/'venv/bin').mkdir(parents=True);(u.WEATHER/'venv/bin/python').touch()
+        (u.WEATHER/'station.cfg').write_text('local configuration');(u.WEATHER/'forward.py').touch()
+        u.APP.mkdir();(u.APP/'mobile.py').write_text('VERSION="0.3.23"')
+        self.folder=u.WEATHER/'versions/v1.9.1-test';(self.folder/'auto_rx/autorx').mkdir(parents=True)
+        (self.folder/'auto_rx/autorx/__init__.py').write_text('__version__ = "1.9.1"\n')
+    def test_status_detects_optional_sidecar_and_update(self):
+        self.assertEqual(u.weather_status()['installed_version'],'1.9.0')
+        with patch.object(u,'weather_catalog',return_value='1.9.1'),patch.object(u,'weather_stage') as stage:
+            u.weather_run(periodic=True);u.weather_run(periodic=True)
+            stage.assert_not_called()
+        self.assertTrue(u.weather_status()['can_install']);self.assertFalse(u.weather_status()['busy'])
+    def test_missing_sidecar_is_inert(self):
+        (u.WEATHER/'station.cfg').unlink()
+        with patch.object(u,'weather_catalog') as catalog:u.weather_run(periodic=True)
+        catalog.assert_not_called();self.assertFalse(u.weather_status()['present'])
+    def test_only_patch_upgrade_is_allowed(self):
+        with patch.object(u,'weather_catalog',return_value='2.0.0'),patch.object(u,'command'),patch.object(u,'weather_stage') as stage:
+            u.weather_run();self.assertFalse(u.weather_status()['can_install'])
+            with self.assertRaisesRegex(RuntimeError,'configuration review'):u.weather_run(install=True)
+            stage.assert_not_called()
+    def test_queue_only_fixed_action_no_url(self):
+        with patch.object(u.os,'geteuid',return_value=0),patch.object(u,'command') as command:
+            with self.assertRaises(RuntimeError):u.broker_action(dict(action='update',operation='weather_install',url='https://invalid.example'))
+            self.assertTrue(u.broker_action(dict(action='update',operation='weather_install'))['busy'])
+            self.assertEqual(command.call_args.args[0][-1],'weather_install')
+            with self.assertRaises(RuntimeError):u.broker_action(dict(action='update',operation='weather_install'))
+    def test_upstream_catalog_rejects_prerelease_or_unsafe_tag(self):
+        from unittest.mock import MagicMock
+        for value in (dict(tag_name='v1.9.1',draft=False,prerelease=False),dict(tag_name='v1.9.1',draft=False,prerelease=True),dict(tag_name='../../etc',draft=False,prerelease=False)):
+            response=MagicMock();response.geturl.return_value=u.WEATHER_LATEST;response.read.return_value=json.dumps(value).encode()
+            with patch.object(u.urllib.request,'urlopen',return_value=context_manager(response)):
+                if value['tag_name']=='v1.9.1' and not value['prerelease']:self.assertEqual(u.weather_catalog(),'1.9.1')
+                else:
+                    with self.assertRaises(RuntimeError):u.weather_catalog()
+    def test_activation_only_touches_weather_services(self):
+        with patch.object(u,'command') as command,patch.object(u,'weather_health'):
+            u.weather_activate(self.folder)
+        self.assertEqual(u.weather_status()['installed_version'],'1.9.1')
+        self.assertEqual((u.WEATHER/'station.cfg').read_text(),'local configuration')
+        self.assertFalse((u.STATE/'weather-pending.json').exists())
+        self.assertTrue(all('pisonde-mobile.service' not in c.args[0] for c in command.call_args_list))
+    def test_failed_activation_restores_override(self):
+        with patch.object(u,'command'),patch.object(u,'weather_health',side_effect=[RuntimeError('bad listener'),None]):
+            with self.assertRaises(RuntimeError):u.weather_activate(self.folder)
+        self.assertEqual(u.weather_status()['installed_version'],'1.9.0')
+        self.assertFalse(u.WEATHER_OVERRIDE.exists());self.assertFalse((u.STATE/'weather-pending.json').exists())
+    def test_build_failure_keeps_original_services(self):
+        with patch.object(u,'weather_catalog',return_value='1.9.1'),patch.object(u,'command',return_value='active'),patch.object(u,'weather_stage',side_effect=RuntimeError('build failed')),patch.object(u,'weather_activate') as activate:
+            with self.assertRaises(RuntimeError):u.weather_run(install=True)
+        activate.assert_not_called();self.assertFalse(u.weather_status()['busy']);self.assertEqual(u.weather_status()['installed_version'],'1.9.0')
+
+def context_manager(value):
+    from contextlib import nullcontext
+    return nullcontext(value)
