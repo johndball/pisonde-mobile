@@ -2,7 +2,7 @@
 
 Application versions, stable-channel deployments and GitHub Releases are related but distinct. An enrolled device installs only the immutable source snapshot authenticated by `updates/signed-stable.json` (legacy devices use `updates/stable.json`); publishing a tag alone does not deploy code. GitHub Releases are available from the repository's Releases page.
 
-## Unreleased
+## 0.3.24 — pending publisher signature
 
 - Add independent stable-release checks and manual background upgrades for the optional stock auto_rx weather uploader on the Updates page. Preserve existing station configuration, receiver privacy, and the PiSonde SDR pipeline; roll back a failed uploader startup.
 

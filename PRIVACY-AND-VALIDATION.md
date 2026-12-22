@@ -1,6 +1,6 @@
 # Public-release privacy and validation notes
 
-Package: **0.3.23**, prepared 29 October 2026.
+Package: **0.3.24**, prepared 22 December 2026.
 
 ## Privacy changes
 
@@ -35,3 +35,5 @@ Wi-Fi recovery inspects local current-boot journals, but stores/displays only fi
 Upstream USB recovery in 0.3.23 is restricted to the installing device's configured upstream MAC and the public AE6000 USB model identifiers. No installation MAC, SSID, captured journal or credentials are embedded in distributed source. Locally observed working SSIDs are kept only in broker memory for authentication-failure filtering. No external connectivity probe is added. Hardware effectiveness of USB reset remains unverified.
 
 0.3.23 adds a local-gateway-only neighbour probe; it does not contact external connectivity-test services. Recovery history holds at most 60 fixed records under the root-owned updater state directory. Runtime IP/MAC data is local dashboard information, not public source. CPU/temperature/power reads use bounded background sampling and do not provide calibrated USB supply or battery measurements.
+
+The optional existing stock auto_rx UDP uploader can check the official upstream release endpoint from the Updates page. Only release metadata is requested during checks; station configuration is not sent to GitHub. Upgrading leaves the main receiver pipeline and its local history unchanged. Upstream package retrieval is separate from the signed PiSonde application channel.
